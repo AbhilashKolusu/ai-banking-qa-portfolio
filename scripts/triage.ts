@@ -14,7 +14,9 @@
  * Output:
  * - Prints a markdown summary to stdout
  * - In CI: writes to $GITHUB_STEP_SUMMARY for the Actions job summary
- * - Optional: posts as a PR comment via GitHub API
+ * - On pull requests in CI: posts (or updates) one PR comment via the GitHub
+ *   API, when GITHUB_TOKEN is set and the run has failures or an earlier
+ *   triage comment exists
  *
  * Usage:
  *   npx ts-node scripts/triage.ts
@@ -28,18 +30,33 @@ import { log } from '../utils/logger';
 import dotenv from 'dotenv';
 dotenv.config();
 
-interface PlaywrightTestResult {
+// Shapes of the Playwright JSON reporter output (only the fields used here).
+// A suite holds specs; a spec holds one test per project; a test holds one
+// result per attempt (retries included).
+interface PlaywrightAttempt {
   status: string;
-  title: string;
-  error?: { message: string; snippet?: string; stack?: string };
-  retry: number;
   duration: number;
-  location?: { file: string; line: number };
+  retry: number;
+  error?: { message?: string; snippet?: string; stack?: string };
+}
+
+interface PlaywrightTest {
+  projectName: string;
+  status: 'expected' | 'unexpected' | 'flaky' | 'skipped';
+  results: PlaywrightAttempt[];
+}
+
+interface PlaywrightSpec {
+  title: string;
+  file: string;
+  line: number;
+  tests: PlaywrightTest[];
 }
 
 interface PlaywrightSuite {
   title: string;
-  specs?: PlaywrightTestResult[];
+  file?: string;
+  specs?: PlaywrightSpec[];
   suites?: PlaywrightSuite[];
 }
 
@@ -51,6 +68,17 @@ interface PlaywrightResults {
     flaky: number;
   };
   suites: PlaywrightSuite[];
+}
+
+/** One failed test in one project, with its last attempt's error. */
+interface Failure {
+  title: string;
+  project: string;
+  file: string;
+  line: number;
+  retry: number;
+  duration: number;
+  error?: PlaywrightAttempt['error'];
 }
 
 type FailureCategory =
@@ -87,30 +115,43 @@ Respond in this exact JSON format (no markdown, just JSON):
   "suggestedAction": "One sentence recommending what to do next"
 }`;
 
-function collectFailures(suites: PlaywrightSuite[], file = ''): PlaywrightTestResult[] {
-  const failures: PlaywrightTestResult[] = [];
+/**
+ * Walks the report and returns every test whose final status is "unexpected"
+ * (failed on every attempt). Flaky tests passed on retry and are not triaged.
+ */
+function collectFailures(suites: PlaywrightSuite[], titlePath: string[] = []): Failure[] {
+  const failures: Failure[] = [];
   for (const suite of suites) {
-    const suiteFile = suite.title || file;
-    if (suite.specs) {
-      for (const spec of suite.specs) {
-        if (spec.status === 'unexpected' || spec.status === 'failed') {
-          failures.push({ ...spec, location: spec.location ?? { file: suiteFile, line: 0 } });
-        }
+    // The top-level suite title is the file name; keep only describe titles.
+    const path = suite.file && titlePath.length === 0 ? [] : [...titlePath, suite.title];
+    for (const spec of suite.specs ?? []) {
+      for (const t of spec.tests) {
+        if (t.status !== 'unexpected') continue;
+        const last = t.results[t.results.length - 1];
+        failures.push({
+          title: [...path, spec.title].filter(Boolean).join(' › '),
+          project: t.projectName,
+          file: spec.file,
+          line: spec.line,
+          retry: last?.retry ?? 0,
+          duration: last?.duration ?? 0,
+          error: last?.error,
+        });
       }
     }
-    if (suite.suites) {
-      failures.push(...collectFailures(suite.suites, suiteFile));
-    }
+    failures.push(...collectFailures(suite.suites ?? [], path));
   }
   return failures;
 }
 
-async function triageFailure(failure: PlaywrightTestResult): Promise<TriageResult> {
-  const errorText = failure.error?.message ?? 'No error message';
-  const snippet = failure.error?.snippet ?? '';
+async function triageFailure(failure: Failure): Promise<TriageResult> {
+  const errorText = stripAnsi(failure.error?.message ?? 'No error message');
+  const snippet = stripAnsi(failure.error?.snippet ?? '');
+  const testTitle = failure.project ? `[${failure.project}] ${failure.title}` : failure.title;
+  const file = `${failure.file}:${failure.line}`;
 
-  const prompt = `Test: ${failure.title}
-File: ${failure.location?.file ?? 'unknown'}:${failure.location?.line ?? 0}
+  const prompt = `Test: ${testTitle}
+File: ${file}
 Retries: ${failure.retry}
 Duration: ${failure.duration}ms
 
@@ -123,9 +164,9 @@ ${snippet ? `Code snippet:\n${snippet}` : ''}`;
 
   if (!response) {
     return {
-      testTitle: failure.title,
-      file: `${failure.location?.file ?? 'unknown'}:${failure.location?.line ?? 0}`,
-      errorMessage: errorText,
+      testTitle,
+      file,
+      errorMessage: errorText.slice(0, 300),
       category: 'UNKNOWN',
       explanation: 'LLM unavailable — set ANTHROPIC_API_KEY for AI triage',
       suggestedAction: 'Review error message manually',
@@ -139,23 +180,28 @@ ${snippet ? `Code snippet:\n${snippet}` : ''}`;
       suggestedAction: string;
     };
     return {
-      testTitle: failure.title,
-      file: `${failure.location?.file ?? 'unknown'}:${failure.location?.line ?? 0}`,
+      testTitle,
+      file,
       errorMessage: errorText.slice(0, 300),
-      category: parsed.category,
+      category: parsed.category in CATEGORY_EMOJI ? parsed.category : 'UNKNOWN',
       explanation: parsed.explanation,
       suggestedAction: parsed.suggestedAction,
     };
   } catch {
     return {
-      testTitle: failure.title,
-      file: `${failure.location?.file ?? 'unknown'}:${failure.location?.line ?? 0}`,
+      testTitle,
+      file,
       errorMessage: errorText.slice(0, 300),
       category: 'UNKNOWN',
       explanation: response.content.slice(0, 200),
       suggestedAction: 'Review error manually',
     };
   }
+}
+
+/** Playwright error messages carry terminal colour codes. */
+function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;]*m/g, '');
 }
 
 const CATEGORY_EMOJI: Record<FailureCategory, string> = {
@@ -253,6 +299,8 @@ async function main(): Promise<void> {
     log.info('[triage] No failures found — all tests passed!');
     const summary = buildMarkdownSummary([], rawResults.stats);
     writeSummary(summary);
+    // Only update an existing comment: a green run needs no new PR noise.
+    await postPrComment(summary, { createIfMissing: false });
     return;
   }
 
@@ -263,6 +311,7 @@ async function main(): Promise<void> {
   const summary = buildMarkdownSummary(triageResults, rawResults.stats);
   console.log(summary);
   writeSummary(summary);
+  await postPrComment(summary, { createIfMissing: true });
 
   // Save as JSON for programmatic use
   const jsonOutput = path.resolve(process.cwd(), 'test-results/triage.json');
@@ -281,6 +330,95 @@ function writeSummary(content: string): void {
       log.warn(`[triage] Could not write to GITHUB_STEP_SUMMARY: ${String(err)}`);
     }
   }
+}
+
+/** Hidden marker that identifies the triage comment so reruns update it. */
+const COMMENT_MARKER = '<!-- ai-failure-triage -->';
+
+/** The pull request number of this Actions run, if it was triggered by one. */
+function pullRequestNumber(): number | undefined {
+  const eventPath = process.env.GITHUB_EVENT_PATH;
+  if (!eventPath || !fs.existsSync(eventPath)) return undefined;
+  try {
+    const event = JSON.parse(fs.readFileSync(eventPath, 'utf-8')) as {
+      pull_request?: { number?: number };
+    };
+    return event.pull_request?.number;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Posts the summary as a PR comment, or edits the earlier triage comment so a
+ * PR carries one up-to-date report instead of one per push. Never throws:
+ * triage is advisory and must not fail CI (fork PRs, for example, get a
+ * read-only token and are skipped with a warning).
+ */
+async function postPrComment(
+  summary: string,
+  { createIfMissing }: { createIfMissing: boolean },
+): Promise<void> {
+  const token = process.env.GITHUB_TOKEN;
+  const repo = process.env.GITHUB_REPOSITORY;
+  const pr = pullRequestNumber();
+  if (!token || !repo || !pr) return; // Local run, push build, or no token
+
+  const api = process.env.GITHUB_API_URL ?? 'https://api.github.com';
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'Content-Type': 'application/json',
+  };
+  const body = JSON.stringify({ body: `${COMMENT_MARKER}\n${summary}` });
+
+  try {
+    const existing = await findTriageComment(api, repo, pr, headers);
+    let res: Response;
+    if (existing) {
+      res = await fetch(`${api}/repos/${repo}/issues/comments/${existing}`, {
+        method: 'PATCH',
+        headers,
+        body,
+      });
+    } else if (createIfMissing) {
+      res = await fetch(`${api}/repos/${repo}/issues/${pr}/comments`, {
+        method: 'POST',
+        headers,
+        body,
+      });
+    } else {
+      return;
+    }
+    if (!res.ok) {
+      log.warn(`[triage] Could not post PR comment: HTTP ${res.status} ${await res.text()}`);
+      return;
+    }
+    log.info(`[triage] ${existing ? 'Updated' : 'Posted'} triage comment on PR #${pr}`);
+  } catch (err) {
+    log.warn(`[triage] Could not post PR comment: ${String(err)}`);
+  }
+}
+
+async function findTriageComment(
+  api: string,
+  repo: string,
+  pr: number,
+  headers: Record<string, string>,
+): Promise<number | undefined> {
+  for (let page = 1; page <= 10; page++) {
+    const res = await fetch(
+      `${api}/repos/${repo}/issues/${pr}/comments?per_page=100&page=${page}`,
+      { headers },
+    );
+    if (!res.ok) return undefined;
+    const comments = (await res.json()) as { id: number; body?: string }[];
+    const match = comments.find((c) => c.body?.startsWith(COMMENT_MARKER));
+    if (match) return match.id;
+    if (comments.length < 100) return undefined;
+  }
+  return undefined;
 }
 
 main().catch((err) => {
