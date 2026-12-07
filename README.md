@@ -80,7 +80,7 @@ ai-banking-qa-portfolio/
 │   │   ├── transfer.spec.ts
 │   │   ├── billpay.spec.ts
 │   │   ├── register.spec.ts
-│   │   └── ai-generated/      # LLM drafts, human-reviewed
+│   │   └── ai-generated/      # LLM drafts, human-reviewed (one spec per requirement)
 │   ├── api/                   # REST API tests
 │   ├── visual/                # Screenshot baselines
 │   └── a11y/                  # Accessibility checks
@@ -89,6 +89,7 @@ ai-banking-qa-portfolio/
 ├── utils/
 │   ├── llm-client.ts          # Anthropic SDK wrapper (shared by all GenAI features)
 │   ├── self-heal.ts           # Self-healing locator utility
+│   ├── bank-api.ts            # REST helpers: fresh accounts, balance checks
 │   └── logger.ts
 ├── scripts/
 │   ├── generate-tests.ts      # AI test generation from requirements
@@ -176,11 +177,11 @@ npm run triage
 
 The GitHub Actions workflow (`.github/workflows/ci.yml`) runs:
 
-1. **TypeScript type check** — fast gate, fails immediately on type errors
-2. **Sharded test run** — 4 parallel runners, each executing 1/4 of the test suite
+1. **Type check and lint** — fast gate, fails immediately on type or lint errors
+2. **Sharded test run** — 4 parallel runners, each executing 1/4 of the suite (UI, API, visual and a11y)
 3. **Report merge** — combines shard results into a single HTML report artifact
-4. **AI failure triage** — classifies failures and posts to the Actions job summary
-5. **API-only job** — runs REST tests without browser install overhead
+4. **AI failure triage** — classifies failures, writes them to the Actions job summary and,
+   on pull requests, posts one PR comment that later runs update in place
 
 Artifacts retained per run:
 - `playwright-report/` (HTML) — 30 days
@@ -220,6 +221,17 @@ the accessibility audit is in [docs/accessibility-findings.md](docs/accessibilit
 
 `test.fail()` is Playwright's way to mark a known bug: CI stays green while the bug is open, and the test reports
 "unexpectedly passed" the moment it is fixed, so the marker gets removed instead of forgotten.
+
+---
+
+## Known Limitations
+
+- **The suite runs against the live public ParaBank demo.** It is shared, resets its
+  data without notice and is sometimes slow or briefly down. CI retries a failed test
+  twice and each run registers its own customer, but an occasional red run that has
+  nothing to do with the code is expected; the AI triage step usually labels those
+  `ENV_ISSUE` or `FLAKY`. Re-run the workflow before investigating.
+- **Defect reports live in the companion repository** linked under Findings.
 
 ---
 

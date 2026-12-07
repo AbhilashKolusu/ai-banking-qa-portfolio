@@ -90,6 +90,9 @@ After a test run, reads `test-results/results.json` and for each failed test:
    - `TEST_BUG` — incorrect assertion, fix the test
 
 3. Writes a markdown report to `$GITHUB_STEP_SUMMARY` (visible in the GitHub Actions UI)
+4. On pull requests, posts the same report as a PR comment (using the workflow's
+   `GITHUB_TOKEN`). Later runs edit that comment instead of adding new ones, and a
+   green run only updates an existing comment, so passing PRs get no extra noise.
 
 ### Why it matters
 When a CI run fails with 10+ tests, manual triage — reading each error, looking
